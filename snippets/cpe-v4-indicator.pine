@@ -1,0 +1,899 @@
+// ╔════════════════════════════════════════════════════════════════════════════╗
+// ║  CRYPTO PUNK ELITE  v4 · ADAPTIVE QUANT ENGINE                           ║
+// ║  Pine Script v6  ·  Auto-cycle  ·  All crypto  ·  All timeframes         ║
+// ║                                                                            ║
+// ║  NEW MATHEMATICAL CORE:                                                   ║
+// ║  ▸ Ehlers 2-Pole HP + Super Smoother (TASC 2025) → Dominant Cycle        ║
+// ║  ▸ GARCH(1,1) conditional volatility (crypto-optimized ω/α/β)            ║
+// ║  ▸ Fractal Adaptive MA (FRAMA) — D-based alpha, adapts trend/chop        ║
+// ║  ▸ Shannon Binary Entropy — filters random-walk regimes                  ║
+// ║  ▸ Permutation Entropy (m=3) — ordinal pattern complexity                ║
+// ║  ▸ Adaptive RSI (Wilder RMA with variable alpha = 1/cyclePeriod)         ║
+// ║  ▸ Variable-alpha GBM drift (cycle-adaptive EMA of log returns)          ║
+// ║  ▸ Logistic probability P(bull)/P(bear) ∈ (0,1) replaces linear 0-100   ║
+// ║  ▸ Relative Volume confirmation gate                                      ║
+// ║  ▸ All periods auto-derived from detected dominant cycle                  ║
+// ║                                                                            ║
+// ║  Retained from v3: Kalman, KNN-IDW, Hurst R/S, Yang-Zhang σ,            ║
+// ║  Ito-corrected drift, lag-1 AC, OU regime, Kelly, HTF bias,              ║
+// ║  trailing stop, SL/TP, live performance tracker (last 30 trades)         ║
+// ╚════════════════════════════════════════════════════════════════════════════╝
+//@version=6
+indicator("CPE v4 · Adaptive Quant [Auto-Cycle]", shorttitle="CPE v4",
+     overlay=true, max_labels_count=200, max_lines_count=200)
+
+// ═══════════════════════════════ ENUMS ══════════════════════════════════════
+enum EntryMode
+    longOnly  = "Long Only"
+    shortOnly = "Short Only"
+    both      = "Both"
+
+enum StopType
+    atrBased = "ATR-Based"
+    fixedPct = "Fixed %"
+    trailing = "Trailing ATR"
+
+enum VolMode
+    yangZhang = "Yang-Zhang + GARCH"
+    parkinson = "Parkinson + GARCH"
+    garchOnly = "GARCH Only"
+
+// ═══════════════════════════════ GROUPS ═════════════════════════════════════
+string G1 = "━━━ Adaptive Cycle Engine ━━━"
+string G2 = "━━━ Signal Thresholds ━━━"
+string G3 = "━━━ KNN AI Filter ━━━"
+string G4 = "━━━ Entry / External ━━━"
+string G5 = "━━━ Risk Management ━━━"
+string G6 = "━━━ Visuals ━━━"
+
+// ═══════════════════════════════ INPUTS ═════════════════════════════════════
+VolMode   i_vol      = input.enum(VolMode.yangZhang,    "Volatility Model",              group=G1)
+bool      i_kalman   = input.bool(true,  "Kalman on Drift",                              group=G1)
+float     i_kGain    = input.float(0.12, "Kalman Gain",  minval=0.01, maxval=0.99, step=0.01, group=G1)
+bool      i_hurstOn  = input.bool(true,  "Hurst Regime Filter",                          group=G1)
+string    i_htf      = input.timeframe("", "Higher TF (blank=auto)",                     group=G1)
+float     i_gAlpha   = input.float(0.10, "GARCH α (shock)",  minval=0.01, maxval=0.49, step=0.01, group=G1)
+float     i_gBeta    = input.float(0.85, "GARCH β (persist)", minval=0.10, maxval=0.98, step=0.01, group=G1)
+
+float     i_pThresh  = input.float(0.65, "Signal probability threshold (0–1)",
+     minval=0.50, maxval=0.95, step=0.01, group=G2,
+     tooltip="P(bull) > threshold = long signal. 0.65=balanced, 0.75=selective, 0.85=very selective")
+float     i_entropyMax = input.float(0.88, "Max entropy allowed (0–1)",
+     minval=0.50, maxval=0.99, step=0.01, group=G2,
+     tooltip="Blocks entries when market is too random. 1.0=off, 0.88=moderate filter")
+
+bool      i_knnOn    = input.bool(true,  "Enable KNN AI",                                group=G3)
+int       i_kLen     = input.int(50,  "KNN History",    minval=10, maxval=100,            group=G3)
+
+EntryMode i_entry    = input.enum(EntryMode.both,        "Entry Mode",                   group=G4)
+bool      i_extOn    = input.bool(false, "External Filter",                              group=G4)
+float     i_extS1    = input.source(close, "Source 1",                                   group=G4)
+float     i_extS2    = input.source(close, "Source 2",                                   group=G4)
+
+StopType  i_slType   = input.enum(StopType.atrBased,     "Stop Loss Type",               group=G5)
+int       i_atrLenB  = input.int(14, "ATR Base Length",    minval=3,  maxval=50,         group=G5)
+float     i_atrMult  = input.float(2.0, "ATR SL Mult",  minval=0.5, maxval=10.0, step=0.1, group=G5)
+float     i_trailM   = input.float(1.5, "Trail ATR",    minval=0.5, maxval=5.0,  step=0.1, group=G5)
+float     i_rr       = input.float(2.0, "Risk:Reward",  minval=0.5, maxval=10.0, step=0.1, group=G5)
+float     i_pct      = input.float(1.5, "Fixed SL %",   minval=0.1, maxval=20.0, step=0.1, group=G5)
+
+bool      i_cloud    = input.bool(true,  "ATR Cloud",                                    group=G6)
+bool      i_frama    = input.bool(true,  "FRAMA Trend Line",                             group=G6)
+bool      i_ribbon   = input.bool(true,  "EMA Ribbon",                                   group=G6)
+bool      i_bgZones  = input.bool(true,  "Background Zones",                             group=G6)
+bool      i_barCol   = input.bool(true,  "Bar Colors",                                   group=G6)
+bool      i_sqDots   = input.bool(true,  "Squeeze Dots",                                 group=G6)
+bool      i_showSig  = input.bool(true,  "Signal Labels",                                group=G6)
+bool      i_showNear = input.bool(true,  "Near-Signal Triangles",                        group=G6)
+bool      i_showTr   = input.bool(true,  "Trailing Stop",                                group=G6)
+bool      i_showSLTP = input.bool(true,  "SL / TP",                                      group=G6)
+bool      i_showTbl  = input.bool(true,  "Dashboard",                                    group=G6)
+
+// ═══════════════════════════════ CONSTANTS ═══════════════════════════════════
+float EPS     = 1e-10
+int   MAX_TRD = 30
+float PI      = math.pi
+float SQRT2   = math.sqrt(2.0)
+
+// ═══════════════════════════════ COLOR PALETTE ════════════════════════════════
+color C_BULL  = #00e5ff
+color C_BEAR  = #ff4081
+color C_NEUT  = #546e7a
+color C_AMBR  = #ffab00
+color C_WHT   = #eceff1
+color C_DRK   = #0d1117
+
+// ═════════════════════════════════ FUNCTIONS ══════════════════════════════════
+
+// ── Yang-Zhang Volatility ────────────────────────────────────────────────────
+// FIX: removed `simple` qualifier so function accepts series int from caller
+yzVol(int len) =>
+    float k   = 0.34 / (1.34 + float(len + 1) / float(math.max(len - 1, 1)))
+    float sO  = 0.0
+    float sRS = 0.0
+    float sC  = 0.0
+    int   cnt = 0
+    for i = 0 to len - 1
+        float o_ = nz(open[i],  close[i])
+        float h_ = nz(high[i],  close[i])
+        float l_ = nz(low[i],   close[i])
+        float c_ = nz(close[i], close[0])
+        float cp = nz(close[i + 1], close[i])
+        if o_ > 0.0 and h_ > 0.0 and l_ > 0.0 and c_ > 0.0 and cp > 0.0
+            float ovn = math.log(o_ / cp)
+            float u   = math.log(h_ / o_)
+            float d_  = math.log(l_ / o_)
+            float c   = math.log(c_ / o_)
+            sO  += ovn * ovn
+            sRS += u * (u - c) + d_ * (d_ - c)
+            sC  += c * c
+            cnt += 1
+    int   n  = math.max(cnt, 1)
+    float vO = sO  / math.max(n - 1, 1)
+    float vR = sRS / n
+    float vC = sC  / math.max(n - 1, 1)
+    math.sqrt(math.max(vO + k * vC + (1.0 - k) * vR, EPS))
+
+// ── Parkinson Volatility ─────────────────────────────────────────────────────
+// FIX: removed `simple` qualifier
+parkinsonVol(int len) =>
+    float acc = 0.0
+    for i = 0 to len - 1
+        float hl = math.log(math.max(high[i] / math.max(low[i], EPS), EPS))
+        acc += hl * hl
+    math.sqrt(acc / (4.0 * math.log(2.0) * math.max(len, 1)))
+
+// ── Kalman filter ────────────────────────────────────────────────────────────
+kalman(float meas, float gain) =>
+    var float s = 0.0
+    if not na(meas)
+        s := s + gain * (nz(meas, s) - s)
+    s
+
+// ── Hurst R/S ────────────────────────────────────────────────────────────────
+// FIX: removed `simple` qualifier; replaced ta.stdev with manual loop so that
+//      a series-int `len` is fully supported without compile-time constraints
+hurstRS(int len) =>
+    int   safeLen = math.max(len, 2)
+    float hi      = ta.highest(close, safeLen)
+    float lo      = ta.lowest(close,  safeLen)
+    float rng     = hi - lo
+    // manual population stdev over `safeLen` bars
+    float sum_  = 0.0
+    float sum2_ = 0.0
+    for i = 0 to safeLen - 1
+        sum_  += close[i]
+        sum2_ += close[i] * close[i]
+    float mean_ = sum_ / float(safeLen)
+    float sd    = math.sqrt(math.max(sum2_ / float(safeLen) - mean_ * mean_, 0.0))
+    sd > EPS ? math.log(rng / sd) / math.log(float(safeLen)) : 0.5
+
+// ── Sigmoid ──────────────────────────────────────────────────────────────────
+sigmoid(float x) =>
+    1.0 / (1.0 + math.exp(-math.max(-10.0, math.min(10.0, x))))
+
+// ── tanh (bounded feature scaling) ───────────────────────────────────────────
+tanhF(float x) =>
+    float e2 = math.exp(math.max(-20.0, math.min(20.0, 2.0 * x)))
+    (e2 - 1.0) / (e2 + 1.0)
+
+// ── Custom linear regression value at offset 0 (series-int safe) ─────────────
+// Replaces ta.linreg which requires simple int for its length parameter
+linRegVal(float src, int len) =>
+    int   n_    = math.max(len, 2)
+    float sumX  = 0.0
+    float sumY  = 0.0
+    float sumXY = 0.0
+    float sumX2 = 0.0
+    for i = 0 to n_ - 1
+        float xi = float(n_ - 1 - i)
+        sumX  += xi
+        sumY  += src[i]
+        sumXY += xi * src[i]
+        sumX2 += xi * xi
+    float denom = float(n_) * sumX2 - sumX * sumX
+    float slope_  = denom != 0.0 ? (float(n_) * sumXY - sumX * sumY) / denom : 0.0
+    float inter_  = (sumY - slope_ * sumX) / float(n_)
+    // value at most-recent bar (x = n-1) and previous bar (x = n-2)
+    [slope_ * float(n_ - 1) + inter_, slope_ * float(n_ - 2) + inter_, slope_]
+
+// ═══════════════════ EHLERS 2-POLE HP + SUPER SMOOTHER ═══════════════════════
+float HP_PERIOD = 48.0
+float SS_PERIOD = 10.0
+
+float hp_a0 = PI * SQRT2 / HP_PERIOD
+float hp_a1 = math.exp(-hp_a0)
+float hp_c2 = 2.0 * hp_a1 * math.cos(hp_a0)
+float hp_c3 = -(hp_a1 * hp_a1)
+float hp_c1 = (1.0 + hp_c2 - hp_c3) * 0.25
+
+var float hp  = 0.0
+var float hp1 = 0.0
+if bar_index >= 4
+    float hp_new = hp_c1 * (close - 2.0 * nz(close[1], close) + nz(close[2], close)) +
+         hp_c2 * nz(hp, 0.0) + hp_c3 * nz(hp1, 0.0)
+    hp1 := hp
+    hp  := nz(hp_new, 0.0)
+
+float ss_a0 = PI * SQRT2 / SS_PERIOD
+float ss_a1 = math.exp(-ss_a0)
+float ss_c2 = 2.0 * ss_a1 * math.cos(ss_a0)
+float ss_c3 = -(ss_a1 * ss_a1)
+float ss_c1 = 1.0 - ss_c2 - ss_c3
+
+var float ss  = 0.0
+var float ss1 = 0.0
+float ss_new = ss_c1 * (hp + nz(hp[1], hp)) / 2.0 + ss_c2 * nz(ss, 0.0) + ss_c3 * nz(ss1, 0.0)
+ss1 := ss
+ss  := nz(ss_new, 0.0)
+
+int XC_WIN = 48
+float xCount = 0.0
+for i = 0 to XC_WIN - 2
+    if ss[i] * ss[i + 1] < 0.0
+        xCount += 1.0
+var float rawCycle  = 20.0
+float newCycle = xCount > 0.0 ? 2.0 * float(XC_WIN) / xCount : rawCycle
+rawCycle := 0.25 * newCycle + 0.75 * rawCycle
+int cyclePeriod = int(math.round(math.max(8.0, math.min(50.0, rawCycle))))
+
+// ══════════════════════ ADAPTIVE PERIOD DERIVATION ═══════════════════════════
+int aVol   = math.max(10, cyclePeriod)
+int aDrift = math.max(5,  cyclePeriod / 2)
+int aKNN   = math.max(20, math.min(80, cyclePeriod * 2))
+int aStrat = math.max(10, cyclePeriod)
+int aEntro = math.max(10, cyclePeriod)
+int aHurst = math.max(10, cyclePeriod * 2)
+
+// ══════════════════════ AUTO HTF ═════════════════════════════════════════════
+int    chartSec = timeframe.in_seconds()
+string autoHTF  = (chartSec <= 60    ? "5"   :
+                   chartSec <= 300   ? "15"  :
+                   chartSec <= 900   ? "60"  :
+                   chartSec <= 3600  ? "240" :
+                   chartSec <= 14400 ? "D"   : "W")
+string htf = i_htf != "" ? i_htf : autoHTF
+
+[htfClose, htfEMA21] = request.security(syminfo.tickerid, htf,
+     [close, ta.ema(close, 21)], lookahead=barmerge.lookahead_off)
+bool htfBull = nz(htfClose) >= nz(htfEMA21)
+bool htfBear = nz(htfClose) <  nz(htfEMA21)
+
+// ═════════════════════════ STATIC VOLATILITY ══════════════════════════════════
+float sigmaYZ   = yzVol(aVol)
+float sigmaPark = parkinsonVol(aVol)
+float sigmaBase = switch i_vol
+    VolMode.yangZhang => nz(sigmaYZ,   0.01)
+    VolMode.parkinson => nz(sigmaPark, 0.01)
+    VolMode.garchOnly => nz(sigmaYZ,   0.01)
+    => nz(sigmaYZ, 0.01)
+sigmaBase := math.max(sigmaBase, EPS)
+
+// ═════════════════════════ GARCH(1,1) ════════════════════════════════════════
+float prevClose  = nz(close[1], close)
+float logRet     = prevClose > 0.0 ? math.log(close / prevClose) : 0.0
+float longRunVar = sigmaBase * sigmaBase
+float G_OMEGA    = (1.0 - i_gAlpha - i_gBeta) * longRunVar
+
+var float garchVar = longRunVar
+if bar_index < aVol
+    garchVar := longRunVar
+else
+    float prevLR = nz(logRet[1], 0.0)
+    garchVar := math.max(G_OMEGA + i_gAlpha * prevLR * prevLR + i_gBeta * nz(garchVar[1], longRunVar), EPS)
+
+float garchSig   = math.sqrt(garchVar)
+float sigma      = ((i_vol == VolMode.garchOnly) ? garchSig :
+     math.sqrt((sigmaBase * sigmaBase + garchSig * garchSig) / 2.0))
+sigma := math.max(sigma, EPS)
+
+float garchMA    = ta.ema(garchSig, aVol)
+float garchRatio = garchMA > EPS ? garchSig / garchMA : 1.0
+
+// ══════════════════════ VARIABLE-ALPHA GBM DRIFT + ITO ═══════════════════════
+float driftAlpha = 2.0 / (float(aDrift) + 1.0)
+var float adaptMu = 0.0
+adaptMu := driftAlpha * logRet + (1.0 - driftAlpha) * nz(adaptMu[1], 0.0)
+float rawDrift = nz(adaptMu, 0.0) + sigma * sigma * 0.5
+float drift    = i_kalman ? kalman(rawDrift, i_kGain) : nz(rawDrift, 0.0)
+
+// ══════════════════════ SIMONS STATISTICAL METRICS ═══════════════════════════
+float driftMA = nz(ta.ema(drift, 50), 0.0)
+float driftSD = nz(ta.stdev(drift, 50), EPS)
+float driftZ  = driftSD > EPS ? nz((drift - driftMA) / driftSD, 0.0) : 0.0
+
+float snr = nz(math.abs(drift) / sigma, 0.0)
+
+float ac = nz(ta.correlation(logRet, nz(logRet[1], 0.0), aDrift), 0.0)
+
+float logP1   = prevClose > 0.0 ? math.log(prevClose) : 0.0
+float corrOU  = nz(ta.correlation(logRet, logP1, aDrift), 0.0)
+float thetaOU = -corrOU
+float halfLife = thetaOU > 0.01 ? math.log(2.0) / thetaOU : 999.0
+
+float kelly = nz(drift / math.max(sigma * sigma, EPS), 0.0)
+
+// ══════════════════════ HURST REGIME ══════════════════════════════════════════
+float hurst     = hurstRS(math.max(10, aHurst))
+bool  hTrend    = hurst > 0.55
+bool  hMeanRev  = hurst < 0.45
+bool  hRandWalk = not hTrend and not hMeanRev
+bool  hurstOK   = not i_hurstOn or not (hurst > 0.47 and hurst < 0.53)
+
+// ══════════════════════ SHANNON BINARY ENTROPY ═══════════════════════════════
+var float[] retBuf = array.new<float>(60, 0.0)
+array.push(retBuf, logRet)
+if array.size(retBuf) > 60
+    array.shift(retBuf)
+
+float upCnt  = 0.0
+int   eWin   = math.min(array.size(retBuf), aEntro)
+for i = 0 to eWin - 1
+    if array.get(retBuf, array.size(retBuf) - 1 - i) > 0.0
+        upCnt += 1.0
+float pUp      = eWin > 0 ? upCnt / float(eWin) : 0.5
+float pDn      = 1.0 - pUp
+float shannonH = (-(pUp > EPS ? pUp * math.log(pUp) : 0.0) -
+     (pDn > EPS ? pDn * math.log(pDn) : 0.0)) / math.log(2.0)
+bool  entropyOK = shannonH <= i_entropyMax
+
+// ══════════════════════ PERMUTATION ENTROPY (m=3) ════════════════════════════
+int peWin = eWin
+int p0 = 0
+int p1 = 0
+int p2 = 0
+int p3 = 0
+int p4 = 0
+int p5 = 0
+int sz = array.size(retBuf)
+for i = 0 to math.min(peWin, sz) - 3
+    float r0 = array.get(retBuf, sz - 1 - i)
+    float r1 = array.get(retBuf, sz - 2 - i)
+    float r2 = array.get(retBuf, sz - 3 - i)
+    if r0 >= r1 and r1 >= r2
+        p0 += 1
+    else if r0 >= r2 and r2 > r1
+        p1 += 1
+    else if r1 > r0 and r0 >= r2
+        p2 += 1
+    else if r1 >= r2 and r2 > r0
+        p3 += 1
+    else if r2 > r0 and r0 > r1
+        p4 += 1
+    else
+        p5 += 1
+
+float peTot = float(p0 + p1 + p2 + p3 + p4 + p5)
+float permH = 0.0
+if peTot > 0.0
+    // FIX: renamed loop variable from `pi` to `prob_val` to avoid shadowing
+    float[] probs = array.from(float(p0)/peTot, float(p1)/peTot, float(p2)/peTot,
+         float(p3)/peTot, float(p4)/peTot, float(p5)/peTot)
+    for prob_val in probs
+        if prob_val > EPS
+            permH -= prob_val * math.log(prob_val)
+    permH /= math.log(6.0)
+
+// ══════════════════════ FRACTAL ADAPTIVE MA (FRAMA) ══════════════════════════
+var float[] hiBuf = array.new<float>(60, high)
+var float[] loBuf = array.new<float>(60, low)
+array.push(hiBuf, high)
+array.push(loBuf, low)
+if array.size(hiBuf) > 60
+    array.shift(hiBuf)
+    array.shift(loBuf)
+
+int fn   = math.min(math.max(4, aStrat / 2), array.size(hiBuf) / 2)
+int fn2  = math.min(math.max(8, aStrat),     array.size(hiBuf))
+int bsz  = array.size(hiBuf)
+float fHi1 = 0.0
+float fLo1 = 1e15
+float fHi2 = 0.0
+float fLo2 = 1e15
+float fHi3 = 0.0
+float fLo3 = 1e15
+for i = 0 to fn - 1
+    fHi1 := math.max(fHi1, array.get(hiBuf, bsz - 1 - i))
+    fLo1 := math.min(fLo1, array.get(loBuf, bsz - 1 - i))
+for i = fn to fn2 - 1
+    fHi2 := math.max(fHi2, array.get(hiBuf, bsz - 1 - i))
+    fLo2 := math.min(fLo2, array.get(loBuf, bsz - 1 - i))
+for i = 0 to fn2 - 1
+    fHi3 := math.max(fHi3, array.get(hiBuf, bsz - 1 - i))
+    fLo3 := math.min(fLo3, array.get(loBuf, bsz - 1 - i))
+
+float fN1   = fHi1 - fLo1
+float fN2   = fHi2 - fLo2
+float fN3   = fHi3 - fLo3
+float fracD = (fN1 + fN2 > 0.0 and fN3 > 0.0) ?
+     (math.log(fN1 + fN2) - math.log(fN3)) / math.log(2.0) : 1.5
+fracD = math.max(1.0, math.min(2.0, nz(fracD, 1.5)))
+float framaAlpha = math.max(0.01, math.min(1.0, math.exp(-4.6 * (fracD - 1.0))))
+
+var float framaLine = close
+framaLine := framaAlpha * close + (1.0 - framaAlpha) * nz(framaLine[1], close)
+float framaSlope  = framaLine - nz(framaLine[1], framaLine)
+
+// manual stdev for framaSlope (aVol is series int)
+float fsSum  = 0.0
+float fsSum2 = 0.0
+int   fsLen  = math.max(aVol, 2)
+for i = 0 to fsLen - 1
+    fsSum  += framaSlope[i]
+    fsSum2 += framaSlope[i] * framaSlope[i]
+float fsMean = fsSum / float(fsLen)
+float fsSd   = math.sqrt(math.max(fsSum2 / float(fsLen) - fsMean * fsMean, 0.0))
+
+float framaSlopeN = fsSd > EPS ? framaSlope / fsSd : 0.0
+bool  framaBull   = framaSlope > 0.0
+bool  framaBear   = framaSlope < 0.0
+
+// ══════════════════════ ADAPTIVE RSI ══════════════════════════════════════════
+float rmaAlpha = 1.0 / float(math.max(3, aDrift))
+float delta    = close - prevClose
+float gain_    = delta > 0.0 ? delta : 0.0
+float loss_    = delta < 0.0 ? -delta : 0.0
+var float avgG = gain_
+var float avgL = loss_
+avgG := rmaAlpha * gain_ + (1.0 - rmaAlpha) * nz(avgG[1], gain_)
+avgL := rmaAlpha * loss_ + (1.0 - rmaAlpha) * nz(avgL[1], loss_)
+float rsiAdapt   = avgL > EPS ? 100.0 - 100.0 / (1.0 + avgG / avgL) : 100.0
+float rsiSignalL = (hTrend   ? (rsiAdapt > 50.0 ? 1.0 : -0.5) :
+                   hMeanRev  ? (rsiAdapt < 35.0 ? 1.0 : rsiAdapt > 65.0 ? -1.0 : 0.0) :
+                   (rsiAdapt > 50.0 ? 0.5 : -0.3))
+float rsiSignalS = -rsiSignalL
+
+// ══════════════════════ RELATIVE VOLUME ══════════════════════════════════════
+float volMA   = ta.ema(volume, aVol)
+float relVol  = volMA > EPS ? volume / volMA : 1.0
+float volScore = (relVol > 2.0 ? 1.0 : relVol > 1.5 ? 0.6 : relVol > 0.8 ? 0.2 : -0.2)
+
+// ══════════════════════ STRATEGY FILTER ══════════════════════════════════════
+float sqThresh = (i_hurstOn ? (hTrend ? 0.30 : hMeanRev ? 0.15 : 0.22) : 0.25)
+float rng_     = high - low
+float rngAvg_  = ta.ema(rng_, aStrat)
+
+// FIX: replaced ta.linreg (requires simple int) with custom linRegVal function
+int   lrLen    = math.max(5, aStrat)
+[rngLR_curr, _rngLR_prev, _rngSlp] = linRegVal(math.abs(rng_ - rngAvg_), lrLen)
+float rngLR    = rngLR_curr
+
+float rngHi_   = ta.highest(rngLR, math.max(5, aStrat))
+float rngLo_   = ta.lowest(rngLR,  math.max(5, aStrat))
+float rngNorm  = (rngHi_ != rngLo_) ? (rngLR - rngLo_) / (rngHi_ - rngLo_) : 0.5
+bool  squeeze  = rngNorm < sqThresh
+
+[close_lr0, close_lr1, _closeSlp] = linRegVal(close, lrLen)
+float lrSlope  = close_lr0 - close_lr1
+bool  trendUp  = lrSlope > 0.0
+bool  trendDn  = lrSlope < 0.0
+
+// ══════════════════════ ATR ══════════════════════════════════════════════════
+int   atrLen   = math.max(5, aDrift)
+float atr      = ta.atr(atrLen)
+float atrPct   = atr / math.max(close, EPS) * 100.0
+
+// ══════════════════════ KNN (IDW) ════════════════════════════════════════════
+float f1 = nz(ta.percentrank(drift,   aKNN) / 100.0, 0.5)
+float f2 = nz(ta.percentrank(sigma,   aKNN) / 100.0, 0.5)
+float f3 = rngNorm
+float f4 = nz(ta.percentrank(lrSlope, aKNN) / 100.0, 0.5)
+max_bars_back(f1, 200)
+max_bars_back(f2, 200)
+max_bars_back(f3, 200)
+max_bars_back(f4, 200)
+
+float kScore  = 0.0
+float kWeight = 0.0
+if i_knnOn and bar_index >= i_kLen
+    for i = 1 to i_kLen
+        float d = math.sqrt(math.pow(f1-f1[i],2)+math.pow(f2-f2[i],2)+
+             math.pow(f3-f3[i],2)+math.pow(f4-f4[i],2))
+        float w = 1.0 / math.max(d, EPS)
+        kScore  += w * (close[i-1] > close[i] ? 1.0 : -1.0)
+        kWeight += w
+float knnScore = kWeight > EPS ? kScore / kWeight : 0.0
+
+// ═══════════════════ LOGISTIC PROBABILITY SCORING ════════════════════════════
+float MAX_LOGIT = 16.2
+
+float logitL = (2.0  * tanhF(driftZ / 2.0) +
+     1.5  * tanhF(snr / 1.5) +
+     0.8  * ac +
+     1.2  * tanhF(kelly / 3.0) +
+     2.0  * tanhF(knnScore) +
+     0.8  * (2.0 * hurst - 1.0) +
+     1.5  * (1.0 - shannonH * 2.0) +
+     1.0  * (1.0 - permH * 2.0) +
+     1.5  * tanhF(framaSlopeN) +
+     0.8  * rsiSignalL +
+    -0.8  * math.max(0.0, garchRatio - 1.0) +
+     0.5  * volScore +
+     1.0  * (htfBull ? 1.0 : -1.0) +
+     0.8  * (squeeze and trendUp ? 1.0 : squeeze ? 0.3 : trendUp ? 0.3 : -0.3))
+
+float logitS = (-2.0 * tanhF(driftZ / 2.0) +
+     1.5  * tanhF(snr / 1.5) +
+    -0.8  * ac +
+    -1.2  * tanhF(kelly / 3.0) +
+    -2.0  * tanhF(knnScore) +
+    -0.8  * (2.0 * hurst - 1.0) +
+     1.5  * (1.0 - shannonH * 2.0) +
+     1.0  * (1.0 - permH * 2.0) +
+    -1.5  * tanhF(framaSlopeN) +
+     0.8  * rsiSignalS +
+    -0.8  * math.max(0.0, garchRatio - 1.0) +
+     0.5  * volScore +
+    -1.0  * (htfBull ? 1.0 : -1.0) +
+     0.8  * (squeeze and trendDn ? 1.0 : squeeze ? 0.3 : trendDn ? 0.3 : -0.3))
+
+float scale      = MAX_LOGIT / 3.0
+float pBull      = sigmoid(logitL / scale)
+float pBear      = sigmoid(logitS / scale)
+float scoreLong  = pBull * 100.0
+float scoreShort = pBear * 100.0
+
+string gradeL = (pBull >= 0.85 ? "A+" : pBull >= 0.75 ? "A" : pBull >= i_pThresh ? "B" : "–")
+string gradeS = (pBear >= 0.85 ? "A+" : pBear >= 0.75 ? "A" : pBear >= i_pThresh ? "B" : "–")
+
+// ══════════════════════ EXTERNAL FILTER ══════════════════════════════════════
+bool extL = not i_extOn or i_extS1 >= i_extS2
+bool extS = not i_extOn or i_extS1 <= i_extS2
+
+// ══════════════════════ STATE MACHINE ════════════════════════════════════════
+bool canLong  = i_entry == EntryMode.longOnly  or i_entry == EntryMode.both
+bool canShort = i_entry == EntryMode.shortOnly or i_entry == EntryMode.both
+
+var bool inLong  = false
+var bool inShort = false
+
+bool rawBuy   = pBull >= i_pThresh and entropyOK and hurstOK and canLong  and extL
+bool rawSell  = pBear >= i_pThresh and entropyOK and hurstOK and canShort and extS
+bool nearBuy  = pBull >= (i_pThresh - 0.08) and not rawBuy  and not inLong
+bool nearSell = pBear >= (i_pThresh - 0.08) and not rawSell and not inShort
+
+bool buySig  = rawBuy  and not inLong
+bool sellSig = rawSell and not inShort
+
+float slDist = switch i_slType
+    StopType.atrBased => atr * i_atrMult
+    StopType.fixedPct => close * i_pct / 100.0
+    StopType.trailing => atr * i_trailM
+    => atr * i_atrMult
+
+var float trailL = na
+var float trailS = na
+bool trailHitL = inLong  and not na(trailL) and low  < trailL
+bool trailHitS = inShort and not na(trailS) and high > trailS
+bool exitLong  = inLong  and (nz(drift,0.0) < 0.0 or garchRatio > 3.0 or trailHitL)
+bool exitShort = inShort and (nz(drift,0.0) > 0.0 or garchRatio > 3.0 or trailHitS)
+
+if buySig
+    trailL := close - atr * i_trailM
+else if inLong and not exitLong
+    trailL := math.max(nz(trailL, close - atr * i_trailM), close - atr * i_trailM)
+if exitLong
+    trailL := na
+if sellSig
+    trailS := close + atr * i_trailM
+else if inShort and not exitShort
+    trailS := math.min(nz(trailS, close + atr * i_trailM), close + atr * i_trailM)
+if exitShort
+    trailS := na
+
+if buySig
+    inLong  := true
+    inShort := false
+if sellSig
+    inShort := true
+    inLong  := false
+if exitLong
+    inLong  := false
+if exitShort
+    inShort := false
+
+var float slLvl = na
+var float tpLvl = na
+if buySig
+    slLvl := close - slDist
+    tpLvl := close + slDist * i_rr
+if sellSig
+    slLvl := close + slDist
+    tpLvl := close - slDist * i_rr
+if exitLong or exitShort
+    slLvl := na
+    tpLvl := na
+
+// ══════════════════════ PERFORMANCE TRACKER ═══════════════════════════════════
+var float[] e_px  = array.new<float>(0)
+var int[]   e_typ = array.new<int>(0)
+var float[] e_sl  = array.new<float>(0)
+var float[] e_tp  = array.new<float>(0)
+var int[]   e_res = array.new<int>(0)
+
+if buySig
+    array.push(e_px,  close)
+    array.push(e_typ, 1)
+    array.push(e_sl,  close - slDist)
+    array.push(e_tp,  close + slDist * i_rr)
+    array.push(e_res, 0)
+if sellSig
+    array.push(e_px,  close)
+    array.push(e_typ, -1)
+    array.push(e_sl,  close + slDist)
+    array.push(e_tp,  close - slDist * i_rr)
+    array.push(e_res, 0)
+
+if array.size(e_res) > 0
+    for i = 0 to array.size(e_res) - 1
+        if array.get(e_res, i) == 0
+            float sl = array.get(e_sl, i)
+            float tp = array.get(e_tp, i)
+            // FIX: replaced colon-style `if cond : stmt` with proper indented blocks
+            if array.get(e_typ, i) == 1
+                if low <= sl
+                    array.set(e_res, i, -1)
+                else if high >= tp
+                    array.set(e_res, i, 1)
+            else
+                if high >= sl
+                    array.set(e_res, i, -1)
+                else if low <= tp
+                    array.set(e_res, i, 1)
+
+while array.size(e_res) > MAX_TRD
+    array.shift(e_px)
+    array.shift(e_typ)
+    array.shift(e_sl)
+    array.shift(e_tp)
+    array.shift(e_res)
+
+int wins   = 0
+int losses = 0
+int opens  = 0
+if array.size(e_res) > 0
+    for i = 0 to array.size(e_res) - 1
+        int r = array.get(e_res, i)
+        // FIX: replaced colon-style `if r == 1 : wins += 1` with proper blocks
+        if r == 1
+            wins += 1
+        else if r == -1
+            losses += 1
+        else
+            opens += 1
+
+int   closed  = wins + losses
+float winRate = closed > 0 ? float(wins) / float(closed) * 100.0 : 0.0
+float ev      = closed > 0 ? winRate/100.0 * i_rr - (1.0 - winRate/100.0) : 0.0
+
+// ═══════════════════════════ VISUALS ══════════════════════════════════════════
+
+color framaCol = (nz(drift,0.0) > 0.0 and framaBull ? color.new(C_BULL, 0) :
+                  nz(drift,0.0) < 0.0 and framaBear ? color.new(C_BEAR, 0) :
+                  color.new(C_NEUT, 30))
+plot(i_frama ? framaLine : na, "FRAMA", color=framaCol, linewidth=2, display=display.pane)
+
+float cloudBase = framaLine
+float cU2 = cloudBase + atr * 2.0
+float cU1 = cloudBase + atr * 0.75
+float cD1 = cloudBase - atr * 0.75
+float cD2 = cloudBase - atr * 2.0
+
+color cloudTint = (inLong ? C_BULL : inShort ? C_BEAR :
+     pBull > pBear ? C_BULL : C_BEAR)
+
+pCU2 = plot(i_cloud ? cU2 : na, "CU2", color=color.new(C_NEUT, 88), linewidth=1, display=display.pane)
+pCU1 = plot(i_cloud ? cU1 : na, "CU1", color=color.new(C_NEUT, 80), linewidth=1, display=display.pane)
+pCB  = plot(i_cloud ? cloudBase : na, "CB", color=framaCol, linewidth=2, display=display.pane)
+pCD1 = plot(i_cloud ? cD1 : na, "CD1", color=color.new(C_NEUT, 80), linewidth=1, display=display.pane)
+pCD2 = plot(i_cloud ? cD2 : na, "CD2", color=color.new(C_NEUT, 88), linewidth=1, display=display.pane)
+fill(pCU2, pCU1, color=color.new(cloudTint, 95), title="Cloud Up")
+fill(pCU1, pCD1, color=color.new(C_NEUT,   98), title="Cloud Mid")
+fill(pCD1, pCD2, color=color.new(cloudTint, 95), title="Cloud Dn")
+
+float ema9  = ta.ema(close, 9)
+float ema21 = ta.ema(close, 21)
+color rCol9  = (framaBull and htfBull ? color.new(C_BULL, 15) :
+                framaBear and htfBear ? color.new(C_BEAR, 15) : color.new(C_NEUT, 40))
+color rCol21 = (framaBull and htfBull ? color.new(C_BULL, 30) :
+                framaBear and htfBear ? color.new(C_BEAR, 30) : color.new(C_NEUT, 55))
+pR9  = plot(i_ribbon ? ema9  : na, "EMA9",  color=rCol9,  linewidth=2, display=display.pane)
+pR21 = plot(i_ribbon ? ema21 : na, "EMA21", color=rCol21, linewidth=1, display=display.pane)
+fill(pR9, pR21,
+     color=(framaBull and htfBull ? color.new(C_BULL, 90) :
+            framaBear and htfBear ? color.new(C_BEAR, 90) : color.new(C_NEUT, 96)),
+     title="Ribbon Fill")
+
+bgcolor((i_bgZones and hRandWalk and i_hurstOn) ? color.new(C_AMBR, 96) : na, title="RandWalk")
+bgcolor((i_bgZones and not entropyOK)           ? color.new(C_AMBR, 97) : na, title="HighEntropy")
+bgcolor((i_bgZones and squeeze and pBull > 0.50) ? color.new(C_BULL, 95) : na, title="Sq Bull")
+bgcolor((i_bgZones and squeeze and pBear > 0.50) ? color.new(C_BEAR, 95) : na, title="Sq Bear")
+bgcolor(inLong  ? color.new(C_BULL, 96) : na, title="Long BG")
+bgcolor(inShort ? color.new(C_BEAR, 96) : na, title="Short BG")
+
+barcolor((i_barCol and pBull >= i_pThresh) ? color.new(C_BULL, 50) :
+         (i_barCol and pBear >= i_pThresh) ? color.new(C_BEAR, 50) :
+         (i_barCol and hRandWalk)          ? color.new(C_AMBR, 65) : na,
+         title="Bar Regime")
+
+plotshape((i_sqDots and squeeze and trendUp), "Sq↑", shape.circle,
+     location.belowbar, color.new(C_BULL, 45), size=size.tiny)
+plotshape((i_sqDots and squeeze and trendDn), "Sq↓", shape.circle,
+     location.abovebar, color.new(C_BEAR, 45), size=size.tiny)
+
+plotshape((i_showNear and nearBuy),  "Near↑", shape.triangleup,
+     location.belowbar, color.new(C_BULL, 35), size=size.tiny)
+plotshape((i_showNear and nearSell), "Near↓", shape.triangledown,
+     location.abovebar, color.new(C_BEAR, 35), size=size.tiny)
+
+if i_showSig and buySig
+    float sp  = (close - slLvl) / close * 100.0
+    float tp_ = (tpLvl - close) / close * 100.0
+    label.new(bar_index, low,
+         text = "▲  LONG  " + gradeL + "  P=" + str.tostring(pBull*100.0,"#.0") + "%\n" +
+                "E   " + str.tostring(close, format.mintick) + "\n" +
+                "SL  " + str.tostring(slLvl, format.mintick) + "  (−" + str.tostring(sp,"#.1") + "%)\n" +
+                "TP  " + str.tostring(tpLvl, format.mintick) + "  (+" + str.tostring(tp_,"#.1") + "%)\n" +
+                "Cycle " + str.tostring(cyclePeriod) + " bars",
+         style=label.style_label_up, color=color.new(C_BULL,8),
+         textcolor=C_WHT, size=size.small,
+         xloc=xloc.bar_index, yloc=yloc.belowbar)
+
+if i_showSig and sellSig
+    float sp  = (slLvl - close) / close * 100.0
+    float tp_ = (close - tpLvl) / close * 100.0
+    label.new(bar_index, high,
+         text = "▼  SHORT  " + gradeS + "  P=" + str.tostring(pBear*100.0,"#.0") + "%\n" +
+                "E   " + str.tostring(close, format.mintick) + "\n" +
+                "SL  " + str.tostring(slLvl, format.mintick) + "  (+" + str.tostring(sp,"#.1") + "%)\n" +
+                "TP  " + str.tostring(tpLvl, format.mintick) + "  (−" + str.tostring(tp_,"#.1") + "%)\n" +
+                "Cycle " + str.tostring(cyclePeriod) + " bars",
+         style=label.style_label_down, color=color.new(C_BEAR,8),
+         textcolor=C_WHT, size=size.small,
+         xloc=xloc.bar_index, yloc=yloc.abovebar)
+
+if i_showSig and exitLong
+    label.new(bar_index, high, text="✕ EXIT\nLONG",
+         style=label.style_label_down, color=color.new(C_AMBR,15),
+         textcolor=C_WHT, size=size.tiny, xloc=xloc.bar_index, yloc=yloc.abovebar)
+
+if i_showSig and exitShort
+    label.new(bar_index, low, text="✕ EXIT\nSHORT",
+         style=label.style_label_up, color=color.new(C_AMBR,15),
+         textcolor=C_WHT, size=size.tiny, xloc=xloc.bar_index, yloc=yloc.belowbar)
+
+plot((i_showTr and inLong)                ? trailL : na, "TrailL",
+     color=color.new(C_BULL,35), style=plot.style_linebr, linewidth=1, display=display.pane)
+plot((i_showTr and inShort)               ? trailS : na, "TrailS",
+     color=color.new(C_BEAR,35), style=plot.style_linebr, linewidth=1, display=display.pane)
+plot((i_showSLTP and (inLong or inShort)) ? slLvl  : na, "SL",
+     color=color.new(C_BEAR,15), style=plot.style_linebr, linewidth=1, display=display.pane)
+plot((i_showSLTP and (inLong or inShort)) ? tpLvl  : na, "TP",
+     color=color.new(C_BULL,15), style=plot.style_linebr, linewidth=1, display=display.pane)
+
+// ═══════════════════════════ DASHBOARD ════════════════════════════════════════
+if i_showTbl and barstate.islast
+    var table T = table.new(position.top_right, 2, 22,
+         frame_width=1, frame_color=color.new(C_NEUT, 50),
+         border_width=1, border_color=color.new(C_NEUT, 80),
+         bgcolor=color.new(C_DRK, 80))
+
+    color G  = C_BULL
+    color R  = C_BEAR
+    color W  = C_WHT
+    color AM = C_AMBR
+    color GY = color.new(C_NEUT, 30)
+    color BG = color.new(C_DRK, 80)
+
+    table.cell(T, 0, 0, "CPE v4 · AUTO-CYCLE", text_color=W,
+         bgcolor=color.new(C_NEUT, 60), text_size=size.small, text_halign=text.align_center)
+    table.cell(T, 1, 0, "Cycle: " + str.tostring(cyclePeriod) + " bars / " + htf + " HTF",
+         text_color=(htfBull ? G : R), bgcolor=color.new(C_NEUT, 60),
+         text_size=size.small, text_halign=text.align_center)
+
+    table.cell(T, 0, 1, "DRIFT",      text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 1, str.tostring(drift, "#.######"),
+         text_color=(nz(drift,0.0)>0.0?G:R), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 2, "GARCH σ",    text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 2, str.tostring(garchSig,"#.######") + " (" + str.tostring(garchRatio,"#.##") + "×)",
+         text_color=(garchRatio>1.5?R:garchRatio>1.2?AM:G), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 3, "FRAMA D",    text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 3, str.tostring(fracD,"#.###") + (framaBull?" TREND":" CHOP"),
+         text_color=(fracD<1.4?G:fracD>1.7?R:AM), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 4, "ENTROPY",    text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 4, str.tostring(shannonH,"#.###") + " / PE " + str.tostring(permH,"#.###"),
+         text_color=(shannonH<0.75?G:shannonH>0.90?R:AM), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 5, "HURST",      text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 5, str.tostring(hurst,"#.###") + (hTrend?" TRD":hMeanRev?" MR":" RW"),
+         text_color=(hTrend?G:hMeanRev?AM:R), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 6, "SNR / Kelly", text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 6, str.tostring(snr,"#.##") + " / " + str.tostring(kelly,"#.##"),
+         text_color=(snr>1.0?G:snr>0.5?AM:R), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 7, "AC / OU HL", text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 7, str.tostring(ac,"#.###") + " / " + (halfLife<500?str.tostring(halfLife,"#.1")+"b":">500b"),
+         text_color=(math.abs(ac)>0.1?G:W), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 8, "RSI adapt",  text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 8, str.tostring(rsiAdapt,"#.1"),
+         text_color=(rsiAdapt>60?G:rsiAdapt<40?R:W), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 9, "REL VOL",    text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 9, str.tostring(relVol,"#.##") + "×",
+         text_color=(relVol>1.5?G:relVol<0.5?R:W), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 10, "━━━━",      text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 10, "━━━━",      text_color=GY, bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 11, "P(BULL)",   text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 11, str.tostring(pBull*100.0,"#.1") + "%  " + gradeL,
+         text_color=(pBull>=0.85?G:pBull>=i_pThresh?AM:GY), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 12, "P(BEAR)",   text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 12, str.tostring(pBear*100.0,"#.1") + "%  " + gradeS,
+         text_color=(pBear>=0.85?R:pBear>=i_pThresh?AM:GY), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 13, "POSITION",  text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 13, (inLong?"◆ LONG":inShort?"◆ SHORT":"◇ FLAT"),
+         text_color=(inLong?G:inShort?R:GY), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 14, "━━━━",      text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 14, "━━━━",      text_color=GY, bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 15, "STRESS TEST", text_color=GY,
+         bgcolor=color.new(C_NEUT,70), text_size=size.small)
+    table.cell(T, 1, 15, "Last " + str.tostring(MAX_TRD),
+         text_color=W, bgcolor=color.new(C_NEUT,70), text_size=size.small)
+
+    table.cell(T, 0, 16, "WIN RATE",  text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 16, (closed>0?str.tostring(winRate,"#.1")+"%":"–"),
+         text_color=(winRate>=55?G:winRate>=45?AM:R), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 17, "EXP VALUE", text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 17, (closed>0?str.tostring(ev,"#.##")+"R":"–"),
+         text_color=(ev>0?G:R), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 18, "W/L/OPEN",  text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 18, str.tostring(wins)+"/"+str.tostring(losses)+"/"+str.tostring(opens),
+         text_color=W, bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 19, "R:R / Thr", text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 19, "1:" + str.tostring(i_rr,"#.1") + " / " + str.tostring(i_pThresh*100.0,"#.0") + "%",
+         text_color=W, bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 20, "ENTROPY OK", text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 20, (entropyOK?"✓ YES":"✗ NO"),
+         text_color=(entropyOK?G:R), bgcolor=BG, text_size=size.small)
+
+    table.cell(T, 0, 21, "HTF BIAS",  text_color=GY, bgcolor=BG, text_size=size.small)
+    table.cell(T, 1, 21, ((htfBull?"▲ BULL":"▼ BEAR") + "  " + htf),
+         text_color=(htfBull?G:R), bgcolor=BG, text_size=size.small)
+
+// ═══════════════════════════ ALERTS ═══════════════════════════════════════════
+alertcondition(buySig,    "CPE v4 — BUY LONG",   "CPE v4 BUY LONG {{ticker}} {{interval}}")
+alertcondition(sellSig,   "CPE v4 — BUY SHORT",  "CPE v4 BUY SHORT {{ticker}} {{interval}}")
+alertcondition(exitLong,  "CPE v4 — EXIT LONG",  "CPE v4 EXIT LONG {{ticker}} {{interval}}")
+alertcondition(exitShort, "CPE v4 — EXIT SHORT", "CPE v4 EXIT SHORT {{ticker}} {{interval}}")
+alertcondition(nearBuy,   "CPE v4 — NEAR LONG",  "CPE v4 NEAR LONG {{ticker}} {{interval}}")
+alertcondition(nearSell,  "CPE v4 — NEAR SHORT", "CPE v4 NEAR SHORT {{ticker}} {{interval}}")
+
+if buySig
+    alert("CPE v4 BUY LONG | " + syminfo.ticker + " " + timeframe.period +
+         " | P=" + str.tostring(pBull*100.0,"#.1") + "% " + gradeL +
+         " | Cycle=" + str.tostring(cyclePeriod) + "b" +
+         " | E=" + str.tostring(close, format.mintick) +
+         " | SL=" + str.tostring(slLvl, format.mintick) +
+         " | TP=" + str.tostring(tpLvl, format.mintick), alert.freq_once_per_bar)
+
+if sellSig
+    alert("CPE v4 BUY SHORT | " + syminfo.ticker + " " + timeframe.period +
+         " | P=" + str.tostring(pBear*100.0,"#.1") + "% " + gradeS +
+         " | Cycle=" + str.tostring(cyclePeriod) + "b" +
+         " | E=" + str.tostring(close, format.mintick) +
+         " | SL=" + str.tostring(slLvl, format.mintick) +
+         " | TP=" + str.tostring(tpLvl, format.mintick), alert.freq_once_per_bar)
