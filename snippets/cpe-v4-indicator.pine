@@ -177,6 +177,25 @@ tanhF(float x) =>
     float e2 = math.exp(math.max(-20.0, math.min(20.0, 2.0 * x)))
     (e2 - 1.0) / (e2 + 1.0)
 
+// ── Custom EMA supporting series int length (ta.ema requires simple int) ─────
+// Each unique call site gets its own `var` state in Pine Script v6
+customEma(float src, int len) =>
+    float alpha = 2.0 / (float(math.max(len, 1)) + 1.0)
+    var float ema_ = na
+    ema_ := na(ema_) ? src : alpha * src + (1.0 - alpha) * ema_
+    ema_
+
+// ── Custom ATR supporting series int length (ta.atr requires simple int) ─────
+// Uses Wilder RMA smoothing (alpha = 1/length), bootstraps from first true range
+customAtr(int len) =>
+    float prevC = nz(close[1], close)
+    float tr    = math.max(high - low,
+         math.max(math.abs(high - prevC), math.abs(low - prevC)))
+    float alpha = 1.0 / float(math.max(len, 1))
+    var float atr_ = na
+    atr_ := na(atr_) ? tr : alpha * tr + (1.0 - alpha) * atr_
+    atr_
+
 // ── Custom linear regression value at offset 0 (series-int safe) ─────────────
 // Replaces ta.linreg which requires simple int for its length parameter
 linRegVal(float src, int len) =>
@@ -287,7 +306,7 @@ float sigma      = ((i_vol == VolMode.garchOnly) ? garchSig :
      math.sqrt((sigmaBase * sigmaBase + garchSig * garchSig) / 2.0))
 sigma := math.max(sigma, EPS)
 
-float garchMA    = ta.ema(garchSig, aVol)
+float garchMA    = customEma(garchSig, aVol)
 float garchRatio = garchMA > EPS ? garchSig / garchMA : 1.0
 
 // ══════════════════════ VARIABLE-ALPHA GBM DRIFT + ITO ═══════════════════════
@@ -407,7 +426,7 @@ float fN2   = fHi2 - fLo2
 float fN3   = fHi3 - fLo3
 float fracD = (fN1 + fN2 > 0.0 and fN3 > 0.0) ?
      (math.log(fN1 + fN2) - math.log(fN3)) / math.log(2.0) : 1.5
-fracD = math.max(1.0, math.min(2.0, nz(fracD, 1.5)))
+fracD := math.max(1.0, math.min(2.0, nz(fracD, 1.5)))
 float framaAlpha = math.max(0.01, math.min(1.0, math.exp(-4.6 * (fracD - 1.0))))
 
 var float framaLine = close
@@ -444,14 +463,14 @@ float rsiSignalL = (hTrend   ? (rsiAdapt > 50.0 ? 1.0 : -0.5) :
 float rsiSignalS = -rsiSignalL
 
 // ══════════════════════ RELATIVE VOLUME ══════════════════════════════════════
-float volMA   = ta.ema(volume, aVol)
+float volMA   = customEma(volume, aVol)
 float relVol  = volMA > EPS ? volume / volMA : 1.0
 float volScore = (relVol > 2.0 ? 1.0 : relVol > 1.5 ? 0.6 : relVol > 0.8 ? 0.2 : -0.2)
 
 // ══════════════════════ STRATEGY FILTER ══════════════════════════════════════
 float sqThresh = (i_hurstOn ? (hTrend ? 0.30 : hMeanRev ? 0.15 : 0.22) : 0.25)
 float rng_     = high - low
-float rngAvg_  = ta.ema(rng_, aStrat)
+float rngAvg_  = customEma(rng_, aStrat)
 
 // FIX: replaced ta.linreg (requires simple int) with custom linRegVal function
 int   lrLen    = math.max(5, aStrat)
@@ -470,7 +489,7 @@ bool  trendDn  = lrSlope < 0.0
 
 // ══════════════════════ ATR ══════════════════════════════════════════════════
 int   atrLen   = math.max(5, aDrift)
-float atr      = ta.atr(atrLen)
+float atr      = customAtr(atrLen)
 float atrPct   = atr / math.max(close, EPS) * 100.0
 
 // ══════════════════════ KNN (IDW) ════════════════════════════════════════════
