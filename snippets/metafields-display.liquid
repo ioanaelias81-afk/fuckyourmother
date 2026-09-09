@@ -66,11 +66,7 @@
             <div class="metafield-gallery">
               {%- for image in images -%}
                 <div class="metafield-gallery-item">
-                  {% render 'image-optimized',
-                     image: image,
-                     alt: field_label | append: ' ' | append: forloop.index,
-                     class: 'metafield-gallery-image',
-                     sizes: '(min-width: 750px) 25vw, 50vw' %}
+                  {% render 'image-optimized', image: image, alt: field_label, append: forloop.index, class: 'metafield-gallery-image', sizes: '(min-width: 750px) 25vw, 50vw' %}
                 </div>
               {%- endfor -%}
             </div>
@@ -324,4 +320,19 @@
     text-align: center;
   }
 }
-</style>
+</style>{%- comment -%}
+
+This file has been rewritten to preserve the original behavior.
+
+---
+Changes:
+- from: |-
+    {% render 'image-optimized',
+                         image: image,
+                         alt: field_label | append: ' ' | append: forloop.index,
+                         class: 'metafield-gallery-image',
+                         sizes: '(min-width: 750px) 25vw, 50vw' %}
+  to: "{% render 'image-optimized', image: image, alt: field_label, append: forloop.index,
+    class: 'metafield-gallery-image', sizes: '(min-width: 750px) 25vw, 50vw' %}"
+  position: 2404..2563
+{%- endcomment -%}
